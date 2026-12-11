@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define GL_MAX_MUSIC_VOICES 4
+#define GL_MAX_SONG_EVENTS  128
+
 typedef enum {
     SWEET_LICORICE = 0,     /* #1a1c2c */
     SWEET_BLACKBERRY,       /* #5d275d */
@@ -31,6 +34,33 @@ typedef enum {
     GL_SFX_BONUS,
     GL_SFX_COUNT
 } glSoundEffect;
+
+typedef enum {
+    GL_WAVE_SQUARE_25 = 0,
+    GL_WAVE_SQUARE_50,
+    GL_WAVE_TRIANGLE,
+    GL_WAVE_SAW_SOFT
+} glWaveType;
+
+typedef struct {
+    double freq_hz;       /* 0.0 = rest */
+    int duration_steps;   /* length in subdivision steps */
+    int gate_steps;       /* active sounding steps before articulation gap */
+} glNoteEvent;
+
+typedef struct {
+    glWaveType wave;
+    float volume;
+    int event_count;
+    glNoteEvent events[GL_MAX_SONG_EVENTS];
+} glMusicVoice;
+
+typedef struct {
+    int bpm;
+    int steps_per_beat;   /* 4 = 16th-note grid */
+    bool loop;
+    glMusicVoice voices[GL_MAX_MUSIC_VOICES];
+} glPolySong;
 
 typedef struct {
     int x;
@@ -80,5 +110,13 @@ void glMusicStop(void);
 void glMusicUpdate(void);
 void glMusicSetMuted(bool muted);
 bool glMusicIsMuted(void);
+
+/* Nokia-style polyphonic composer & tracker API */
+int  glSongParseVoice(glMusicVoice *voice, const char *nokia_notation, glWaveType wave, float volume);
+void glSongLoad(const glPolySong *song);
+void glSongPlay(void);
+void glSongStop(void);
+bool glSongIsPlaying(void);
+int  glSongGetStep(void);
 
 #endif /* GL2D_H */

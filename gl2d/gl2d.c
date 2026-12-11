@@ -177,6 +177,15 @@ typedef struct {
     double lead_phase;
     double bass_phase;
     ActiveSfx sfx_slots[MAX_ACTIVE_SFX];
+
+    /* Polyphonic Nokia Composer state */
+    bool song_loaded;
+    bool song_playing;
+    glPolySong song;
+    int song_step;
+    int voice_event_idx[GL_MAX_MUSIC_VOICES];
+    int voice_step_in_event[GL_MAX_MUSIC_VOICES];
+    double voice_phase[GL_MAX_MUSIC_VOICES];
 } gl2dContext;
 
 static gl2dContext ctx = {0};
@@ -204,6 +213,168 @@ static double synth_square(double phase, double duty) {
 static double synth_triangle(double phase) {
     double frac = phase - floor(phase);
     return 4.0 * fabs(frac - 0.5) - 1.0;
+}
+
+static double synth_wave(glWaveType wave, double phase) {
+    double frac = phase - floor(phase);
+    switch (wave) {
+        case GL_WAVE_SQUARE_25: return (frac < 0.25) ? 1.0 : -1.0;
+        case GL_WAVE_SQUARE_50: return (frac < 0.50) ? 1.0 : -1.0;
+        case GL_WAVE_TRIANGLE:  return 4.0 * fabs(frac - 0.5) - 1.0;
+        case GL_WAVE_SAW_SOFT:  return (2.0 * frac - 1.0) * 0.7;
+        default:                return (frac < 0.50) ? 1.0 : -1.0;
+    }
+}
+
+static double note_to_freq(char note_char, char accidental, int octave) {
+    int semitone = -1;
+    switch (note_char) {
+        case 'c': semitone = 0;  break;
+        case 'd': semitone = 2;  break;
+        case 'e': semitone = 4;  break;
+        case 'f': semitone = 5;  break;
+        case 'g': semitone = 7;  break;
+        case 'a': semitone = 9;  break;
+        case 'b': semitone = 11; break;
+        default:  return 0.0;
+    }
+
+    if (accidental == '#') semitone += 1;
+    else if (accidental == 'b') semitone -= 1;
+
+    int midi = (octave + 1) * 12 + semitone;
+    return 440.0 * pow(2.0, (midi - 69) / 12.0);
+}
+
+int glSongParseVoice(glMusicVoice *voice, const char *nokia_notation, glWaveType wave, float volume) {
+    if (!voice || !nokia_notation) return 0;
+
+    memset(voice, 0, sizeof(*voice));
+    voice->wave = wave;
+    voice->volume = volume;
+
+    const char *p = nokia_notation;
+    while (*p != '\0' && voice->event_count < GL_MAX_SONG_EVENTS) {
+        while (*p == ' ' || *p == ',' || *p == '|') p++;
+        if (*p == '\0') break;
+
+        int denom = 4;
+        if (*p >= '0' && *p <= '9') {
+            denom = 0;
+            while (*p >= '0' && *p <= '9') {
+                denom = denom * 10 + (*p - '0');
+                p++;
+            }
+            if (denom <= 0) denom = 4;
+        }
+
+        bool dotted = false;
+        if (*p == '.') {
+            dotted = true;
+            p++;
+        }
+
+        char n = (*p >= 'A' && *p <= 'Z') ? (char)(*p - 'A' + 'a') : *p;
+        if (n == '\0') break;
+        p++;
+
+        double freq = 0.0;
+        if (n == 'p' || n == 'r' || n == '-') {
+            freq = 0.0;
+            if (*p >= '0' && *p <= '9') p++;
+        } else {
+            char acc = 0;
+            if (*p == '#' || *p == 'b') {
+                acc = *p;
+                p++;
+            }
+            int oct = 4;
+            if (*p >= '0' && *p <= '9') {
+                oct = *p - '0';
+                p++;
+            }
+            freq = note_to_freq(n, acc, oct);
+        }
+
+        int steps = 16 / denom;
+        if (steps < 1) steps = 1;
+        if (dotted) {
+            steps = (steps * 3) / 2;
+            if (steps < 1) steps = 1;
+        }
+
+        glNoteEvent *ev = &voice->events[voice->event_count++];
+        ev->freq_hz = freq;
+        ev->duration_steps = steps;
+        ev->gate_steps = (steps > 1 && freq > 0.0) ? (steps - 1) : steps;
+        if (ev->gate_steps < 1 && freq > 0.0) ev->gate_steps = 1;
+    }
+
+    return voice->event_count;
+}
+
+static void reset_song_positions_locked(void) {
+    ctx.song_step = 0;
+    ctx.step_pos = 0;
+    for (int v = 0; v < GL_MAX_MUSIC_VOICES; v++) {
+        ctx.voice_event_idx[v] = 0;
+        ctx.voice_step_in_event[v] = 0;
+        ctx.voice_phase[v] = 0.0;
+    }
+}
+
+void glSongLoad(const glPolySong *song) {
+    if (!song) return;
+    if (ctx.audio_ready) {
+        SDL_LockAudioDevice(ctx.audio_dev);
+    }
+    ctx.song = *song;
+    if (ctx.song.bpm <= 0) ctx.song.bpm = 140;
+    if (ctx.song.steps_per_beat <= 0) ctx.song.steps_per_beat = 4;
+    ctx.song_loaded = true;
+    reset_song_positions_locked();
+    if (ctx.audio_ready) {
+        SDL_UnlockAudioDevice(ctx.audio_dev);
+    }
+}
+
+void glSongPlay(void) {
+    if (!ctx.audio_ready || !ctx.song_loaded) return;
+    SDL_LockAudioDevice(ctx.audio_dev);
+    ctx.music_playing = false;
+    ctx.song_playing = true;
+    reset_song_positions_locked();
+    SDL_UnlockAudioDevice(ctx.audio_dev);
+    SDL_PauseAudioDevice(ctx.audio_dev, 0);
+}
+
+void glSongStop(void) {
+    if (!ctx.audio_ready) {
+        ctx.song_playing = false;
+        return;
+    }
+    SDL_LockAudioDevice(ctx.audio_dev);
+    ctx.song_playing = false;
+    reset_song_positions_locked();
+    SDL_UnlockAudioDevice(ctx.audio_dev);
+}
+
+bool glSongIsPlaying(void) {
+    bool playing = false;
+    if (!ctx.audio_ready) return ctx.song_playing;
+    SDL_LockAudioDevice(ctx.audio_dev);
+    playing = ctx.song_playing;
+    SDL_UnlockAudioDevice(ctx.audio_dev);
+    return playing;
+}
+
+int glSongGetStep(void) {
+    int step = 0;
+    if (!ctx.audio_ready) return ctx.song_step;
+    SDL_LockAudioDevice(ctx.audio_dev);
+    step = ctx.song_step;
+    SDL_UnlockAudioDevice(ctx.audio_dev);
+    return step;
 }
 
 static int sfx_length_samples(glSoundEffect sfx) {
@@ -251,21 +422,89 @@ static double eval_sfx_sample(ActiveSfx *s) {
     return wave * env * 0.22;
 }
 
+static void advance_poly_step_locked(void) {
+    ctx.song_step++;
+    bool any_active = false;
+
+    for (int v = 0; v < GL_MAX_MUSIC_VOICES; v++) {
+        glMusicVoice *voice = &ctx.song.voices[v];
+        if (voice->event_count <= 0) continue;
+
+        if (ctx.voice_event_idx[v] < voice->event_count) {
+            ctx.voice_step_in_event[v]++;
+            const glNoteEvent *ev = &voice->events[ctx.voice_event_idx[v]];
+            if (ctx.voice_step_in_event[v] >= ev->duration_steps) {
+                ctx.voice_step_in_event[v] = 0;
+                ctx.voice_event_idx[v]++;
+                if (ctx.voice_event_idx[v] >= voice->event_count) {
+                    if (ctx.song.loop) {
+                        ctx.voice_event_idx[v] = 0;
+                    }
+                }
+            }
+        }
+
+        if (ctx.voice_event_idx[v] < voice->event_count) {
+            any_active = true;
+        }
+    }
+
+    if (!any_active && !ctx.song.loop) {
+        ctx.song_playing = false;
+        reset_song_positions_locked();
+    }
+}
+
 static void audio_callback(void *userdata, uint8_t *stream, int len) {
     (void)userdata;
     int16_t *out = (int16_t *)stream;
     int num_samples = len / (int)sizeof(int16_t);
 
-    if (ctx.step_samples < 1) {
-        const double step_sec = 60.0 / 145.0 / 2.0;
-        ctx.step_samples = (int)(AUDIO_SAMPLE_RATE * step_sec);
-        if (ctx.step_samples < 1) ctx.step_samples = 1;
-    }
-
     for (int i = 0; i < num_samples; i++) {
         double mix = 0.0;
 
-        if (ctx.music_playing) {
+        if (ctx.song_playing && ctx.song_loaded) {
+            int spb = (ctx.song.steps_per_beat > 0) ? ctx.song.steps_per_beat : 4;
+            int bpm = (ctx.song.bpm > 0) ? ctx.song.bpm : 140;
+            int step_len = (int)(AUDIO_SAMPLE_RATE * (60.0 / (double)bpm / (double)spb));
+            if (step_len < 1) step_len = 1;
+
+            for (int v = 0; v < GL_MAX_MUSIC_VOICES; v++) {
+                const glMusicVoice *voice = &ctx.song.voices[v];
+                if (voice->event_count <= 0) continue;
+                int eidx = ctx.voice_event_idx[v];
+                if (eidx < 0 || eidx >= voice->event_count) continue;
+
+                const glNoteEvent *ev = &voice->events[eidx];
+                int total_ev_samples = ev->duration_steps * step_len;
+                int gate_samples = ev->gate_steps * step_len;
+                int pos_in_ev = ctx.voice_step_in_event[v] * step_len + ctx.step_pos;
+
+                if (ev->freq_hz > 0.0 && pos_in_ev < gate_samples) {
+                    double local_t = (double)pos_in_ev / (double)(gate_samples > 0 ? gate_samples : 1);
+                    double env = (local_t < 0.04) ? (local_t / 0.04) : (1.0 - 0.55 * local_t);
+                    double w = synth_wave(voice->wave, ctx.voice_phase[v]);
+                    if (!ctx.music_muted) {
+                        mix += w * (double)voice->volume * env;
+                    }
+                    ctx.voice_phase[v] += ev->freq_hz / (double)AUDIO_SAMPLE_RATE;
+                    if (ctx.voice_phase[v] >= 1024.0) ctx.voice_phase[v] -= 1024.0;
+                }
+                (void)total_ev_samples;
+            }
+
+            ctx.step_pos++;
+            if (ctx.step_pos >= step_len) {
+                ctx.step_pos = 0;
+                advance_poly_step_locked();
+            }
+        } else if (ctx.music_playing) {
+            if (ctx.step_samples < 1) {
+                const double step_sec = 60.0 / 145.0 / 2.0;
+                ctx.step_samples = (int)(AUDIO_SAMPLE_RATE * step_sec);
+                if (ctx.step_samples < 1) ctx.step_samples = 1;
+            }
+
             double t = (double)ctx.step_pos / (double)ctx.step_samples;
             double env = (t < 0.05) ? (t / 0.05) : (1.0 - 0.65 * t);
             double lead_freq = LEAD_MELODY[ctx.music_step % 16];
@@ -337,6 +576,7 @@ void glPlaySfx(glSoundEffect sfx) {
 void glMusicStart(void) {
     if (!ctx.audio_ready) return;
     SDL_LockAudioDevice(ctx.audio_dev);
+    ctx.song_playing = false;
     ctx.music_playing = true;
     SDL_UnlockAudioDevice(ctx.audio_dev);
     SDL_PauseAudioDevice(ctx.audio_dev, 0);
@@ -345,13 +585,16 @@ void glMusicStart(void) {
 void glMusicStop(void) {
     if (!ctx.audio_ready) {
         ctx.music_playing = false;
+        ctx.song_playing = false;
         return;
     }
     SDL_PauseAudioDevice(ctx.audio_dev, 1);
     SDL_LockAudioDevice(ctx.audio_dev);
     ctx.music_playing = false;
+    ctx.song_playing = false;
     ctx.step_pos = 0;
     ctx.music_step = 0;
+    reset_song_positions_locked();
     for (int i = 0; i < MAX_ACTIVE_SFX; i++) {
         ctx.sfx_slots[i].active = false;
     }
@@ -395,12 +638,15 @@ static void init_audio(void) {
     if (ctx.audio_dev != 0) {
         ctx.audio_ready = true;
         ctx.music_playing = false;
+        ctx.song_playing = false;
+        ctx.song_loaded = false;
         ctx.music_muted = false;
         ctx.music_step = 0;
         ctx.step_pos = 0;
         ctx.step_samples = (int)(AUDIO_SAMPLE_RATE * (60.0 / 145.0 / 2.0));
         ctx.lead_phase = 0.0;
         ctx.bass_phase = 0.0;
+        reset_song_positions_locked();
         memset(ctx.sfx_slots, 0, sizeof(ctx.sfx_slots));
     } else {
         ctx.audio_ready = false;
@@ -415,6 +661,7 @@ static void close_audio(void) {
     ctx.audio_dev = 0;
     ctx.audio_ready = false;
     ctx.music_playing = false;
+    ctx.song_playing = false;
 }
 
 static void apply_sdl_color(SweetColor color) {
